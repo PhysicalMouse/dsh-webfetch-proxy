@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Web fetch proxy",
+    "description": "Configure the HTTP(S) proxy used by web_fetch. Find it under the left sidebar's panel list. Enabling proxy routing affects page fetching only; model requests and other outbound connections remain direct."
+  }
+}

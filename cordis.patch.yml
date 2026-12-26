@@ -1,0 +1,29 @@
+# dsh-webfetch-proxy bundle patch.
+#
+# 1. Insert this bundle's Host plugin: it registers a `proxy-http` web fetch
+#    provider and a small config route for the sidebar panel.
+# 2. Point the web seam's fetch capability at that provider, so the
+#    model-facing `web_fetch` tool retrieves pages through the configured proxy.
+#    Other outbound HTTP (LLM routes, MCP, telemetry) stays on the process-wide
+#    direct dispatcher; only this provider's requests use the proxy.
+- insert:
+    - id: webfetch-proxy
+      name: 'dsh-webfetch-proxy'
+      config:
+        enabled: false
+        proxyUrl: ''
+        noProxy:
+          - '127.0.0.1'
+          - 'localhost'
+          - '::1'
+          - '10.0.0.0/8'
+          - '172.16.0.0/12'
+          - '192.168.0.0/16'
+          - '169.254.0.0/16'
+          - 'fc00::/7'
+          - 'fe80::/10'
+
+- id: web
+  name: '@deepseek-ai/dsh-web'
+  config:
+    fetchProvider: proxy-http

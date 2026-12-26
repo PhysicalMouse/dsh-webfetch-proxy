@@ -1,0 +1,57 @@
+{
+  "name": "dsh-webfetch-proxy",
+  "version": "1.0.0",
+  "description": "Route DeepSeek Harness web_fetch requests through a configurable HTTP(S) proxy, with a sidebar panel for the proxy settings.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "README.zh.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "web-fetch",
+    "proxy",
+    "http-proxy"
+  ],
+  "license": "MIT",
+  "author": "PhysicalMouse",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PhysicalMouse/dsh-webfetch-proxy.git"
+  },
+  "homepage": "https://github.com/PhysicalMouse/dsh-webfetch-proxy#readme",
+  "bugs": {
+    "url": "https://github.com/PhysicalMouse/dsh-webfetch-proxy/issues"
+  },
+  "dependencies": {
+    "undici": "7.30.5"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.5",
+    "node": ">=22.19.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  }
+}
