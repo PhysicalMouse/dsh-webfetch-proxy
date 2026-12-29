@@ -15,6 +15,7 @@ window.__ModuleLoader__.load({
     const PANEL_ID = 'webfetch-proxy'
     // Document-relative, exactly like the page's RPC calls (`api/...`).
     const ROUTE = 'api/dsh-webfetch-proxy/config'
+    const WEB_FETCH_MODES = ['always', 'prefer-search', 'disabled']
 
     const zh = {
       title: '网页抓取代理',
@@ -26,6 +27,12 @@ window.__ModuleLoader__.load({
       proxyUrlPlaceholder: '例如 http://127.0.0.1:7890',
       noProxy: '不走代理的地址',
       noProxyHint: '用逗号分隔，支持域名、IP 和 CIDR 网段。回环地址始终直连。',
+      webFetchMode: 'web_fetch 模式',
+      webFetchModeHint:
+        '「优先使用 Token 搜索」在 Token 搜索可用时隐藏 web_fetch，让模型先用 web_search，搜索不可用时自动回退到 web_fetch；「禁用 web_fetch」始终隐藏并向调用方报错。',
+      webFetchModeAlways: '始终可用（走代理或直连）',
+      webFetchModePreferSearch: '优先使用 Token 搜索',
+      webFetchModeDisabled: '禁用 web_fetch',
       save: '保存',
       saving: '保存中…',
       retry: '重试',
@@ -45,6 +52,12 @@ window.__ModuleLoader__.load({
       proxyUrlPlaceholder: 'e.g. http://127.0.0.1:7890',
       noProxy: 'Bypass list',
       noProxyHint: 'Comma separated. Accepts hostnames, IPs and CIDR ranges. Loopback always stays direct.',
+      webFetchMode: 'web_fetch mode',
+      webFetchModeHint:
+        '"Prefer token search" hides web_fetch while the token-backed search is ready, so the model uses web_search first and falls back to web_fetch when search is unavailable. "Disable web_fetch" always hides it and rejects direct calls.',
+      webFetchModeAlways: 'Always available (proxy or direct)',
+      webFetchModePreferSearch: 'Prefer token search',
+      webFetchModeDisabled: 'Disable web_fetch',
       save: 'Save',
       saving: 'Saving…',
       retry: 'Retry',
@@ -153,6 +166,7 @@ window.__ModuleLoader__.load({
       const [enabled, setEnabled] = React.useState(false)
       const [proxyUrl, setProxyUrl] = React.useState('')
       const [noProxy, setNoProxy] = React.useState('')
+      const [webFetchMode, setWebFetchMode] = React.useState('always')
       const [saving, setSaving] = React.useState(false)
       const [error, setError] = React.useState(null)
       const [saved, setSaved] = React.useState(false)
@@ -165,6 +179,7 @@ window.__ModuleLoader__.load({
             setEnabled(data.enabled === true)
             setProxyUrl(typeof data.proxyUrl === 'string' ? data.proxyUrl : '')
             setNoProxy(Array.isArray(data.noProxy) ? data.noProxy.join(', ') : '')
+            setWebFetchMode(WEB_FETCH_MODES.includes(data.webFetchMode) ? data.webFetchMode : 'always')
             setLoading(false)
           })
           .catch(err => {
@@ -189,6 +204,7 @@ window.__ModuleLoader__.load({
         const payload = {
           enabled,
           proxyUrl: trimmed,
+          webFetchMode: WEB_FETCH_MODES.includes(webFetchMode) ? webFetchMode : 'always',
           noProxy: noProxy
             .split(',')
             .map(part => part.trim())
@@ -220,6 +236,27 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { style: card },
+            h(
+              'div',
+              { style: { marginBottom: 18 } },
+              h('label', { htmlFor: 'webfetch-proxy-mode', style: label }, t('webFetchMode')),
+              h(
+                'select',
+                {
+                  id: 'webfetch-proxy-mode',
+                  value: webFetchMode,
+                  onChange: event => {
+                    setWebFetchMode(event.target.value)
+                    setSaved(false)
+                  },
+                  style: input,
+                },
+                h('option', { value: 'always' }, t('webFetchModeAlways')),
+                h('option', { value: 'prefer-search' }, t('webFetchModePreferSearch')),
+                h('option', { value: 'disabled' }, t('webFetchModeDisabled')),
+              ),
+              h('p', { style: hint }, t('webFetchModeHint')),
+            ),
             h(
               'div',
               { style: row },

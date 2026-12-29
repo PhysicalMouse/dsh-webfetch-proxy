@@ -1,6 +1,6 @@
 {
   "name": "dsh-webfetch-proxy",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Route DeepSeek Harness web_fetch requests through a configurable HTTP(S) proxy, with a sidebar panel for the proxy settings.",
   "type": "module",
   "exports": {

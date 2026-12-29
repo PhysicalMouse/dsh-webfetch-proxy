@@ -12,6 +12,7 @@
       config:
         enabled: false
         proxyUrl: ''
+        webFetchMode: always
         noProxy:
           - '127.0.0.1'
           - 'localhost'

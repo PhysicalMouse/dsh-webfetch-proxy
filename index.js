@@ -9,7 +9,9 @@
  * The provider reuses the same retrieval policy as the shipped `http`
  * provider (URL validation, same-origin redirects, byte/char caps, charset
  * decoding), but sends through an undici `ProxyAgent` built from the proxy
- * settings saved in this plugin's own Config.
+ * settings saved in this plugin's own Config. Its `ready()` honors the
+ * `webFetchMode` setting: always available, prefer the token-backed search
+ * (hidden while `ctx.web.searchReady()` is ready), or disabled.
  *
  * It also registers one authenticated `connection.fetch` route below `/api`
  * that the left-sidebar panel uses to read and save the proxy settings.
@@ -29,6 +31,7 @@ export const inject = ['web', 'connection']
 
 const PROVIDER_ID = 'proxy-http'
 const ROUTE_PATH = '/api/dsh-webfetch-proxy/config'
+const WEB_FETCH_MODES = ['always', 'prefer-search', 'disabled']
 const DEFAULT_NO_PROXY = [
   '127.0.0.1',
   'localhost',
@@ -57,7 +60,8 @@ function normalizeSettings(config) {
   const noProxy = source
     .filter(entry => typeof entry === 'string' && entry.trim().length > 0)
     .map(entry => entry.trim())
-  return { enabled, proxyUrl, noProxy }
+  const webFetchMode = WEB_FETCH_MODES.includes(raw.webFetchMode) ? raw.webFetchMode : 'always'
+  return { enabled, proxyUrl, noProxy, webFetchMode }
 }
 
 /** Validate a proxy URL for saving and for use. Throws a plain Error on misuse. */
@@ -185,6 +189,25 @@ function bypassesProxy(noProxy, hostname) {
   return false
 }
 
+/**
+ * Whether the web seam's selected search provider is ready for `llmProvider`'s
+ * route, i.e. the token-backed `web_search` can run. Requires at least one
+ * registered search provider because `searchReady()` answers true when
+ * selection fails and the failure surfaces from `search()` instead.
+ */
+async function searchAvailableFor(web, llmProvider) {
+  if (web === undefined || typeof web.searchReady !== 'function') return false
+  if (typeof web.listProviders === 'function') {
+    const providers = web.listProviders()
+    if (!Array.isArray(providers?.search) || providers.search.length === 0) return false
+  }
+  try {
+    return (await web.searchReady(llmProvider)) === true
+  } catch {
+    return false
+  }
+}
+
 function parseFetchUrl(input) {
   let url
   try {
@@ -256,13 +279,33 @@ class ProxyHttpFetchProvider {
     zh: '通过你配置的代理抓取公开的 HTTP(S) 页面，其余抓取策略与内置抓取器一致。',
   }
 
-  constructor(settings) {
+  constructor(settings, searchAvailable) {
     this.settings = settings
+    this.searchAvailable = searchAvailable
     this.agents = new Map()
   }
 
   available() {
     return true
+  }
+
+  /**
+   * Whether `web_fetch` may be offered to a model on `llmProvider`'s route.
+   * `tool-web` withholds the tool while this answers false.
+   * - `disabled`: never ready.
+   * - `prefer-search`: not ready while the token-backed search is ready for the
+   *   route, so the model uses `web_search` first and falls back to `web_fetch`
+   *   only when search is unavailable.
+   * - `always`: always ready.
+   */
+  async ready(llmProvider) {
+    if (this.settings.webFetchMode === 'disabled') return false
+    if (this.settings.webFetchMode !== 'prefer-search') return true
+    try {
+      return !(await this.searchAvailable(llmProvider))
+    } catch {
+      return true
+    }
   }
 
   /** Build (or reuse) the ProxyAgent for one proxy URL. */
@@ -291,6 +334,9 @@ class ProxyHttpFetchProvider {
   }
 
   async fetch(request, signal) {
+    if (this.settings.webFetchMode === 'disabled') {
+      throw new WebError('web_fetch is disabled by the plugin settings', 'WEB_FETCH_DISABLED')
+    }
     if (signal?.aborted) throw new WebError('web fetch aborted', 'WEB_ABORTED')
     const timeoutSignal = AbortSignal.timeout(FETCH_TIMEOUT_MS)
     const combined = signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal])
@@ -445,7 +491,7 @@ function jsonResponse(value, status = 200) {
 export function apply(ctx, config) {
   const settings = normalizeSettings(config)
 
-  const provider = new ProxyHttpFetchProvider(settings)
+  const provider = new ProxyHttpFetchProvider(settings, llmProvider => searchAvailableFor(ctx.web, llmProvider))
   ctx.effect(() => {
     const dispose = ctx.web.registerFetchProvider(provider)
     return () => {
@@ -466,6 +512,9 @@ export function apply(ctx, config) {
         // POST: validate and persist through the profile config editor so the
         // saved values live in the user's own patch layer.
         const body = await request.json()
+        if (body !== null && typeof body === 'object' && body.webFetchMode !== undefined && !WEB_FETCH_MODES.includes(body.webFetchMode)) {
+          return jsonResponse({ ok: false, error: '无效的 web_fetch 模式' }, 400)
+        }
         const next = normalizeSettings(body)
         if (next.enabled && next.proxyUrl.length === 0) {
           return jsonResponse({ ok: false, error: '启用代理前需要先填写代理地址' }, 400)
