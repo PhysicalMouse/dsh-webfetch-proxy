@@ -14,8 +14,8 @@ A plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 ## Requirements
 
-- DSH `^0.3.0-rc.5` with the web client
-- Node.js `>=22.19.0`
+- DSH `>=0.3.0-rc.5 <0.4.0 || >=0.4.0-alpha.1 <0.5.0` with the web client
+- Node.js `^24.22.3 || >=26.13.1`
 
 ## Install
 
