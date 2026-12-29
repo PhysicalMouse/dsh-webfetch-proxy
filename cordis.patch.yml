@@ -1,7 +1,9 @@
 # dsh-webfetch-proxy bundle patch.
 #
 # 1. Insert this bundle's Host plugin: it registers a `proxy-http` web fetch
-#    provider and a small config route for the sidebar panel.
+#    provider, an optional `mcp-web-search` search provider (only when both
+#    searchUrl and searchApiKey are configured), and a small config route for
+#    the sidebar panel.
 # 2. Point the web seam's fetch capability at that provider, so the
 #    model-facing `web_fetch` tool retrieves pages through the configured proxy.
 #    Other outbound HTTP (LLM routes, MCP, telemetry) stays on the process-wide
@@ -13,6 +15,8 @@
         enabled: false
         proxyUrl: ''
         webFetchMode: always
+        searchUrl: ''
+        searchApiKey: ''
         noProxy:
           - '127.0.0.1'
           - 'localhost'

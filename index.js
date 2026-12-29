@@ -13,8 +13,12 @@
  * `webFetchMode` setting: always available, prefer the token-backed search
  * (hidden while `ctx.web.searchReady()` is ready), or disabled.
  *
+ * When a search endpoint URL and key are configured, it also registers
+ * `mcp-web-search`, a `WebSearchProvider` that speaks MCP Streamable HTTP
+ * against that endpoint.
+ *
  * It also registers one authenticated `connection.fetch` route below `/api`
- * that the left-sidebar panel uses to read and save the proxy settings.
+ * that the left-sidebar panel uses to read and save the settings.
  */
 import { ProxyAgent, fetch as undiciFetch } from 'undici'
 
@@ -32,6 +36,10 @@ export const inject = ['web', 'connection']
 const PROVIDER_ID = 'proxy-http'
 const ROUTE_PATH = '/api/dsh-webfetch-proxy/config'
 const WEB_FETCH_MODES = ['always', 'prefer-search', 'disabled']
+const SEARCH_PROVIDER_ID = 'mcp-web-search'
+const MCP_PROTOCOL_VERSION = '2025-06-18'
+const MCP_CLIENT_INFO = { name: 'dsh-webfetch-proxy', version: '1.0.0' }
+const SEARCH_TIMEOUT_MS = 30_000
 const DEFAULT_NO_PROXY = [
   '127.0.0.1',
   'localhost',
@@ -61,7 +69,9 @@ function normalizeSettings(config) {
     .filter(entry => typeof entry === 'string' && entry.trim().length > 0)
     .map(entry => entry.trim())
   const webFetchMode = WEB_FETCH_MODES.includes(raw.webFetchMode) ? raw.webFetchMode : 'always'
-  return { enabled, proxyUrl, noProxy, webFetchMode }
+  const searchUrl = typeof raw.searchUrl === 'string' ? raw.searchUrl.trim() : ''
+  const searchApiKey = typeof raw.searchApiKey === 'string' ? raw.searchApiKey.trim() : ''
+  return { enabled, proxyUrl, noProxy, webFetchMode, searchUrl, searchApiKey }
 }
 
 /** Validate a proxy URL for saving and for use. Throws a plain Error on misuse. */
@@ -77,6 +87,24 @@ function assertProxyUrl(value) {
     throw new Error('代理地址只支持 http:// 或 https://')
   }
   if (parsed.hostname.length === 0) throw new Error('代理地址缺少主机名')
+}
+
+/** Validate the MCP search endpoint URL. Throws a plain Error on misuse. */
+function assertSearchUrl(value) {
+  if (value.length === 0) throw new Error('请填写搜索服务地址，例如 http://127.0.0.1:8080/mcp/web-search')
+  let parsed
+  try {
+    parsed = new URL(value)
+  } catch {
+    throw new Error(`搜索服务地址不是有效的 URL：${value}`)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('搜索服务地址只支持 http:// 或 https://')
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new Error('搜索服务地址里不要内嵌账号密码，请使用密钥字段')
+  }
+  if (parsed.hostname.length === 0) throw new Error('搜索服务地址缺少主机名')
 }
 
 function normalizeHost(hostname) {
@@ -480,6 +508,553 @@ class ProxyHttpFetchProvider {
   }
 }
 
+/** First non-empty trimmed string among the arguments. */
+function firstString(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim()
+  }
+  return undefined
+}
+
+/** Whether a parsed search payload entry carries a candidate URL field. */
+function looksLikeSource(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  return firstString(value.url, value.link, value.href, value.sourceUrl, value.source_url) !== undefined
+}
+
+/** Find the first array of source-like entries inside a parsed MCP payload. */
+function findResultArray(value, depth = 0) {
+  if (depth > 4 || value === null || typeof value !== 'object') return undefined
+  if (Array.isArray(value)) return value.some(item => looksLikeSource(item)) ? value : undefined
+  const preferredKeys = ['results', 'sources', 'items', 'data', 'hits', 'pages', 'organic', 'webpages', 'links']
+  for (const key of preferredKeys) {
+    if (Object.prototype.hasOwnProperty.call(value, key)) {
+      const nested = findResultArray(value[key], depth + 1)
+      if (nested !== undefined) return nested
+    }
+  }
+  for (const nestedValue of Object.values(value)) {
+    if (nestedValue !== null && typeof nestedValue === 'object') {
+      const nested = findResultArray(nestedValue, depth + 1)
+      if (nested !== undefined) return nested
+    }
+  }
+  return undefined
+}
+
+/** Map a parsed JSON object/array into an optional answer plus candidate entries. */
+function searchPayloadFromJson(value) {
+  if (value === null || typeof value !== 'object') return undefined
+  if (Array.isArray(value)) return { content: undefined, candidates: value }
+  const content = firstString(value.answer, value.summary, typeof value.content === 'string' ? value.content : undefined)
+  const array = findResultArray(value)
+  if (array !== undefined) return { content, candidates: array }
+  if (looksLikeSource(value)) return { content, candidates: [value] }
+  return { content, candidates: [] }
+}
+
+/** Extract markdown/plain links from a text search result as a last resort. */
+function parseSourcesFromText(text) {
+  const sources = []
+  const seen = new Set()
+  const linkPattern = /\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/g
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line.length === 0) continue
+    linkPattern.lastIndex = 0
+    let matched = false
+    let match
+    while ((match = linkPattern.exec(line)) !== null) {
+      const url = match[2]
+      matched = true
+      if (seen.has(url)) continue
+      seen.add(url)
+      const title = match[1].trim()
+      const snippet = line.replace(match[0], '').replace(/^[\s\-*•\d.、]+/, '').trim()
+      sources.push({ url, ...(title.length > 0 ? { title } : {}), ...(snippet.length > 0 ? { snippet } : {}) })
+    }
+    if (!matched) {
+      const plain = line.match(/https?:\/\/[^\s<>()]+/)
+      if (plain !== null && !seen.has(plain[0])) {
+        seen.add(plain[0])
+        sources.push({ url: plain[0] })
+      }
+    }
+  }
+  return sources
+}
+
+/** Convert one candidate entry from the MCP tool into a WebSearchSource. */
+function sourceFromCandidate(candidate) {
+  if (typeof candidate === 'string') {
+    const url = candidate.trim()
+    return /^https?:\/\//i.test(url) ? { url } : undefined
+  }
+  if (candidate === null || typeof candidate !== 'object') return undefined
+  const urlText = firstString(candidate.url, candidate.link, candidate.href, candidate.sourceUrl, candidate.source_url)
+  if (urlText === undefined) return undefined
+  let parsed
+  try {
+    parsed = new URL(urlText)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+  const source = { url: parsed.toString() }
+  const title = firstString(candidate.title, candidate.name, candidate.headline)
+  if (title !== undefined) source.title = title
+  const snippet = firstString(candidate.snippet, candidate.excerpt, candidate.description)
+  if (snippet !== undefined) source.snippet = snippet
+  const summary = firstString(candidate.summary, candidate.content, candidate.text, snippet)
+  if (summary !== undefined) source.summary = summary
+  const publishedAt = firstString(candidate.publishedAt, candidate.published_at, candidate.publishedDate, candidate.published_date, candidate.date, candidate.timestamp)
+  if (publishedAt !== undefined) source.publishedAt = publishedAt
+  return source
+}
+
+function collectTextParts(result) {
+  if (!Array.isArray(result?.content)) return []
+  const texts = []
+  for (const part of result.content) {
+    if (part !== null && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string') {
+      texts.push(part.text)
+    }
+  }
+  return texts
+}
+
+/** Normalize an MCP tools/call result into the seam's WebSearchResult shape. */
+function normalizeSearchResult(toolResult) {
+  if (toolResult === null || typeof toolResult !== 'object') {
+    throw new WebError('MCP search tool returned no result', 'WEB_PROVIDER_ERROR')
+  }
+  const texts = collectTextParts(toolResult)
+  if (toolResult.isError === true) {
+    const message = texts.join('\n').trim() || 'MCP search tool returned an error'
+    throw new WebError(`web search failed: ${message}`, 'WEB_PROVIDER_ERROR')
+  }
+  const sources = []
+  const seen = new Set()
+  let answer
+  const addCandidates = (candidates, content) => {
+    if (answer === undefined && content !== undefined) answer = content
+    for (const candidate of candidates) {
+      const source = sourceFromCandidate(candidate)
+      if (source === undefined || seen.has(source.url)) continue
+      seen.add(source.url)
+      sources.push(source)
+    }
+  }
+  if (toolResult.structuredContent !== undefined) {
+    const parsed = searchPayloadFromJson(toolResult.structuredContent)
+    if (parsed !== undefined) addCandidates(parsed.candidates, parsed.content)
+  }
+  for (const text of texts) {
+    let parsedJson
+    try {
+      parsedJson = JSON.parse(text)
+    } catch {
+      parsedJson = undefined
+    }
+    if (parsedJson !== undefined) {
+      const parsed = searchPayloadFromJson(parsedJson)
+      if (parsed !== undefined) addCandidates(parsed.candidates, parsed.content)
+      continue
+    }
+    addCandidates(parseSourcesFromText(text), undefined)
+  }
+  if (sources.length === 0) {
+    const text = texts.join('\n').trim()
+    if (text.length > 0) return { content: text.slice(0, 8000), sources: [], truncated: false }
+    return { sources: [], truncated: false }
+  }
+  return { ...(answer !== undefined ? { content: answer } : {}), sources, truncated: false }
+}
+
+function parseErrorMessage(text) {
+  try {
+    const parsed = JSON.parse(text)
+    const message = parsed?.error?.message ?? parsed?.message
+    if (typeof message === 'string' && message.length > 0) return message
+  } catch {
+    // Not JSON; fall through to the plain-text excerpt.
+  }
+  return text.replace(/\s+/g, ' ').trim().slice(0, 300)
+}
+
+function mcpHttpError(status, text) {
+  const detail = parseErrorMessage(text)
+  const error = new WebError(
+    `MCP search endpoint returned HTTP ${status}${detail.length > 0 ? `: ${detail}` : ''}`,
+    'WEB_PROVIDER_ERROR',
+  )
+  if (status === 401 || status === 403) error.credentialRejected = true
+  if (status === 404 || (status === 400 && /session/i.test(detail))) error.sessionExpired = true
+  return error
+}
+
+function jsonRpcError(error) {
+  const code = error?.code
+  const message = typeof error?.message === 'string' ? error.message : 'unknown error'
+  const wrapped = new WebError(`MCP error${code === undefined ? '' : ` ${code}`}: ${message}`, 'WEB_PROVIDER_ERROR')
+  if (/session/i.test(message)) wrapped.sessionExpired = true
+  return wrapped
+}
+
+function unwrapJsonRpcResponse(payload, expectedId) {
+  const candidates = Array.isArray(payload) ? payload : [payload]
+  const message = candidates.find(item => item !== null && typeof item === 'object'
+    && (item.id === expectedId || (item.id !== undefined && String(item.id) === String(expectedId)))
+    && ('result' in item || 'error' in item))
+    ?? candidates.find(item => item !== null && typeof item === 'object' && ('result' in item || 'error' in item))
+  if (message === undefined) throw new WebError('MCP search endpoint returned no JSON-RPC response', 'WEB_PROVIDER_ERROR')
+  if (message.error !== undefined && message.error !== null) throw jsonRpcError(message.error)
+  return message.result
+}
+
+function abortError() {
+  const error = new Error('operation aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+function raceAbort(promise, signal) {
+  if (signal === undefined) return promise
+  if (signal.aborted) return Promise.reject(abortError())
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError())
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      error => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
+}
+
+function matchSseData(data, expectedId) {
+  let parsed
+  try {
+    parsed = JSON.parse(data)
+  } catch {
+    return undefined
+  }
+  const messages = Array.isArray(parsed) ? parsed : [parsed]
+  for (const message of messages) {
+    if (message === null || typeof message !== 'object') continue
+    if (!('result' in message || 'error' in message)) continue
+    if (message.id === expectedId || (message.id !== undefined && String(message.id) === String(expectedId))) {
+      return message
+    }
+  }
+  return undefined
+}
+
+/** Read a Streamable HTTP SSE response until the JSON-RPC message for `expectedId` arrives. */
+async function readSseJsonRpc(response, expectedId) {
+  if (response.body === null) throw new WebError('MCP search endpoint returned an empty event stream', 'WEB_PROVIDER_ERROR')
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let dataLines = []
+  const dispatch = () => {
+    if (dataLines.length === 0) return undefined
+    const data = dataLines.join('\n')
+    dataLines = []
+    return matchSseData(data, expectedId)
+  }
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let newlineIndex
+      while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+        let line = buffer.slice(0, newlineIndex)
+        buffer = buffer.slice(newlineIndex + 1)
+        if (line.endsWith('\r')) line = line.slice(0, -1)
+        if (line === '') {
+          const message = dispatch()
+          if (message !== undefined) return message
+          continue
+        }
+        if (line.startsWith(':') || !line.startsWith('data:')) continue
+        let data = line.slice(5)
+        if (data.startsWith(' ')) data = data.slice(1)
+        dataLines.push(data)
+      }
+    }
+    buffer += decoder.decode()
+    if (buffer.startsWith('data:')) {
+      let data = buffer.slice(5)
+      if (data.startsWith(' ')) data = data.slice(1)
+      dataLines.push(data)
+    }
+    const message = dispatch()
+    if (message !== undefined) return message
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+  throw new WebError('MCP search endpoint closed the stream without a response', 'WEB_PROVIDER_ERROR')
+}
+
+function toolNameFromEndpoint(endpoint) {
+  try {
+    const url = new URL(endpoint)
+    const segments = url.pathname.split('/').filter(segment => segment.length > 0)
+    const last = segments.at(-1)
+    return last === undefined ? 'web-search' : decodeURIComponent(last)
+  } catch {
+    return 'web-search'
+  }
+}
+
+function scoreToolName(name, fallback) {
+  const normalized = name.toLowerCase()
+  let score = 0
+  if (normalized === fallback.toLowerCase()) score += 2
+  if (normalized === 'web-search' || normalized === 'web_search' || normalized === 'websearch') score += 4
+  else if (normalized.includes('web') && normalized.includes('search')) score += 3
+  else if (normalized.includes('search')) score += 2
+  return score
+}
+
+function chooseSearchTool(tools, fallbackName) {
+  const usable = tools.filter(tool => tool !== null && typeof tool === 'object' && typeof tool.name === 'string')
+  if (usable.length === 0) return undefined
+  let best
+  let bestScore = 0
+  for (const tool of usable) {
+    const score = scoreToolName(tool.name, fallbackName)
+    if (score > bestScore) {
+      best = tool
+      bestScore = score
+    }
+  }
+  if (best !== undefined) return best
+  return usable.length === 1 ? usable[0] : undefined
+}
+
+function describeTool(tool) {
+  const schema = tool?.inputSchema !== null && typeof tool?.inputSchema === 'object' ? tool.inputSchema : {}
+  const properties = schema.properties !== null && typeof schema.properties === 'object' ? schema.properties : {}
+  const names = Object.keys(properties)
+  const queryField = ['query', 'q', 'search_query', 'searchQuery', 'keyword', 'keywords', 'text', 'prompt'].find(field => names.includes(field))
+    ?? (names.length === 1 ? names[0] : 'query')
+  const limitField = ['max_results', 'maxResults', 'limit', 'count', 'num_results', 'numResults', 'top_k', 'topK'].find(field => names.includes(field))
+  const required = Array.isArray(schema.required) ? schema.required.filter(item => typeof item === 'string') : []
+  return { name: tool.name, queryField, limitField, required }
+}
+
+function buildToolArguments(tool, request) {
+  const args = { [tool.queryField]: request.query }
+  if (tool.limitField !== undefined) {
+    if (typeof request.maxResults === 'number' && Number.isFinite(request.maxResults)) args[tool.limitField] = request.maxResults
+    else if (tool.required.includes(tool.limitField)) args[tool.limitField] = 10
+  }
+  return args
+}
+
+function translateMcpFailure(error, timeoutSignal) {
+  if (error instanceof WebError) return error
+  if (timeoutSignal?.aborted) {
+    return new WebError('web search timed out while initializing the MCP endpoint', 'WEB_PROVIDER_ERROR', { cause: error })
+  }
+  return new WebError(
+    `MCP search endpoint failed: ${error instanceof Error ? error.message : String(error)}`,
+    'WEB_PROVIDER_ERROR',
+    { cause: error },
+  )
+}
+
+/** Minimal MCP Streamable HTTP (JSON-RPC over POST, JSON or SSE responses) client. */
+class McpGatewayClient {
+  constructor(endpoint, apiKey) {
+    this.endpoint = endpoint
+    this.apiKey = apiKey
+    this.nextId = 1
+    this.session = undefined
+    this.sessionPromise = undefined
+  }
+
+  headersFor(session) {
+    const headers = {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    }
+    if (this.apiKey.length > 0) headers.authorization = `Bearer ${this.apiKey}`
+    if (session?.id !== undefined) headers['mcp-session-id'] = session.id
+    if (session?.protocolVersion !== undefined) headers['mcp-protocol-version'] = session.protocolVersion
+    return headers
+  }
+
+  async post(message, signal, options = {}) {
+    const session = options.session ?? this.session
+    const response = await fetch(this.endpoint, {
+      method: 'POST',
+      headers: this.headersFor(session),
+      body: JSON.stringify(message),
+      redirect: 'error',
+      signal,
+    })
+    const returnedSessionId = response.headers.get('mcp-session-id') ?? undefined
+    if (!response.ok) {
+      const text = await response.text().catch(() => '')
+      throw mcpHttpError(response.status, text)
+    }
+    if (options.responseExpected === false) {
+      await response.body?.cancel().catch(() => {})
+      return { result: undefined, sessionId: returnedSessionId }
+    }
+    const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
+    let payload
+    if (contentType.includes('text/event-stream')) {
+      payload = await readSseJsonRpc(response, message.id)
+    } else {
+      const text = await response.text()
+      if (text.trim().length === 0) throw new WebError('MCP search endpoint returned an empty response', 'WEB_PROVIDER_ERROR')
+      try {
+        payload = JSON.parse(text)
+      } catch {
+        throw new WebError('MCP search endpoint returned invalid JSON', 'WEB_PROVIDER_ERROR')
+      }
+    }
+    return { result: unwrapJsonRpcResponse(payload, message.id), sessionId: returnedSessionId }
+  }
+
+  async initializeSession(signal) {
+    const { result, sessionId } = await this.post({
+      jsonrpc: '2.0',
+      id: this.nextId++,
+      method: 'initialize',
+      params: {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: MCP_CLIENT_INFO,
+      },
+    }, signal)
+    if (result === null || typeof result !== 'object') {
+      throw new WebError('MCP initialize returned no result', 'WEB_PROVIDER_ERROR')
+    }
+    const protocolVersion = typeof result.protocolVersion === 'string' && result.protocolVersion.length > 0
+      ? result.protocolVersion
+      : MCP_PROTOCOL_VERSION
+    const session = { id: sessionId, protocolVersion, tool: undefined }
+    await this.post({ jsonrpc: '2.0', method: 'notifications/initialized' }, signal, { responseExpected: false, session })
+    session.tool = await this.discoverTool(session, signal)
+    return session
+  }
+
+  async discoverTool(session, signal) {
+    const fallbackName = toolNameFromEndpoint(this.endpoint)
+    let tools = []
+    try {
+      const { result } = await this.post({ jsonrpc: '2.0', id: this.nextId++, method: 'tools/list', params: {} }, signal, { session })
+      if (Array.isArray(result?.tools)) tools = result.tools
+    } catch (error) {
+      if (error instanceof WebError && (error.sessionExpired || error.credentialRejected)) throw error
+      tools = []
+    }
+    const chosen = chooseSearchTool(tools, fallbackName)
+    if (chosen !== undefined) return describeTool(chosen)
+    return { name: fallbackName, queryField: 'query', limitField: undefined, required: [] }
+  }
+
+  resetSession() {
+    this.session = undefined
+    this.sessionPromise = undefined
+  }
+
+  async ensureSession(signal) {
+    if (this.session !== undefined) return this.session
+    if (this.sessionPromise === undefined) {
+      const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS)
+      this.sessionPromise = this.initializeSession(timeoutSignal).then(session => {
+        this.session = session
+        return session
+      }).catch(error => {
+        this.sessionPromise = undefined
+        throw translateMcpFailure(error, timeoutSignal)
+      })
+    }
+    return await raceAbort(this.sessionPromise, signal)
+  }
+
+  async callTool(request, signal) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const session = await this.ensureSession(signal)
+      const args = buildToolArguments(session.tool, request)
+      try {
+        const { result } = await this.post({
+          jsonrpc: '2.0',
+          id: this.nextId++,
+          method: 'tools/call',
+          params: { name: session.tool.name, arguments: args },
+        }, signal, { session })
+        return result
+      } catch (error) {
+        if (attempt === 0 && error instanceof WebError && error.sessionExpired === true) {
+          this.resetSession()
+          continue
+        }
+        throw error
+      }
+    }
+    throw new WebError('MCP search session could not be established', 'WEB_PROVIDER_ERROR')
+  }
+}
+
+/** Search provider backed by a user-configured MCP Streamable HTTP endpoint. */
+class McpWebSearchProvider {
+  id = SEARCH_PROVIDER_ID
+  title = 'MCP Web Search'
+  description = {
+    en: 'Searches the web through the configured MCP Streamable HTTP endpoint. Set its URL and key in the Web fetch proxy panel.',
+    zh: '通过配置的 MCP Streamable HTTP 端点搜索网页；请在「网页抓取代理」面板中填写地址和密钥。',
+  }
+
+  constructor(settings) {
+    this.settings = settings
+    this.client = undefined
+  }
+
+  available() {
+    try {
+      assertSearchUrl(this.settings.searchUrl)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async ready() {
+    return this.available() && this.settings.searchApiKey.length > 0
+  }
+
+  clientFor() {
+    if (this.client === undefined) this.client = new McpGatewayClient(this.settings.searchUrl, this.settings.searchApiKey)
+    return this.client
+  }
+
+  async search(request, signal) {
+    if (!this.available()) throw new WebError('MCP search endpoint is not configured', 'WEB_PROVIDER_ERROR')
+    if (this.settings.searchApiKey.length === 0) throw new WebError('MCP search API key is not configured', 'WEB_PROVIDER_CREDENTIAL_MISSING')
+    if (signal?.aborted) throw new WebError('web search aborted', 'WEB_ABORTED')
+    const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS)
+    const combined = signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal])
+    try {
+      const toolResult = await this.clientFor().callTool(request, combined)
+      return normalizeSearchResult(toolResult)
+    } catch (error) {
+      if (error instanceof WebError) throw error
+      if (timeoutSignal.aborted && !(signal?.aborted)) {
+        throw new WebError('web search timed out', 'WEB_PROVIDER_ERROR', { cause: error })
+      }
+      if (combined.aborted) throw new WebError('web search aborted', 'WEB_ABORTED', { cause: error })
+      throw new WebError(`web search failed: ${error instanceof Error ? error.message : String(error)}`, 'WEB_PROVIDER_ERROR', { cause: error })
+    }
+  }
+}
+
 function jsonResponse(value, status = 200) {
   return new Response(JSON.stringify(value), {
     status,
@@ -499,6 +1074,11 @@ export function apply(ctx, config) {
       void provider.close()
     }
   })
+
+  if (settings.searchUrl.length > 0 && settings.searchApiKey.length > 0) {
+    const searchProvider = new McpWebSearchProvider(settings)
+    ctx.effect(() => ctx.web.registerSearchProvider(searchProvider))
+  }
 
   const route = {
     path: ROUTE_PATH,
@@ -522,6 +1102,13 @@ export function apply(ctx, config) {
         if (next.proxyUrl.length > 0) {
           try {
             assertProxyUrl(next.proxyUrl)
+          } catch (error) {
+            return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, 400)
+          }
+        }
+        if (next.searchUrl.length > 0) {
+          try {
+            assertSearchUrl(next.searchUrl)
           } catch (error) {
             return jsonResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }, 400)
           }

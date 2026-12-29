@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Web fetch proxy",
-    "description": "Configure the HTTP(S) proxy and availability mode for web_fetch (always available, prefer token search, or disabled). Find it under the left sidebar's panel list. Proxy routing affects page fetching only; model requests and other outbound connections remain direct."
+    "description": "Configure the HTTP(S) proxy, web_fetch availability mode (always available, prefer token search, or disabled), and an optional MCP search endpoint. Find it under the left sidebar's panel list. Proxy routing affects page fetching only; model requests and other outbound connections remain direct."
   }
 }
